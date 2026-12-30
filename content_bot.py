@@ -17,7 +17,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (BufferedInputFile, CallbackQuery, ChatJoinRequest,
                            InlineKeyboardButton, InlineKeyboardMarkup, Message)
 
-TOKEN = "YOUR_BOT_TOKEN"
+TOKEN = "9094885093:AAG5LYVHTbdgLXE91iaUDXGUMIWDEkY447Q"
 OWNER = 8760574602
 OWNER_USERNAME = "phtalic"
 LOG = -1006079372225
