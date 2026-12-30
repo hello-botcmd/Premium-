@@ -17,10 +17,10 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (BufferedInputFile, CallbackQuery, ChatJoinRequest, CopyTextButton, InputMediaPhoto,
                            InlineKeyboardButton, InlineKeyboardMarkup, Message)
 
-TOKEN = os.environ["BOT_TOKEN"]
-OWNERS = {int(x) for x in (os.environ.get("OWNER_IDS") or os.environ["OWNER_ID"]).split(",") if x.strip()}
-OWNER_USERNAME = os.environ["OWNER_USERNAME"].lstrip("@")
-LOG = int(os.environ["LOG_CHAT_ID"])
+TOKEN = "9094885093:AAG5LYVHTbdgLXE91iaUDXGUMIWDEkY447Q"
+OWNERS = 8760574602
+OWNER_USERNAME = "phtalic"
+LOG = -1006079372225
 IST = timezone(timedelta(hours=5, minutes=30))
 
 bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
