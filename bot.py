@@ -29,7 +29,8 @@ r = Router()
 r.message.filter(F.chat.type == "private")
 
 # ───────────── database ─────────────
-db = sqlite3.connect("content_bot.db", isolation_level=None)
+DB_DIR = os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", ".")
+db = sqlite3.connect(os.path.join(DB_DIR, "content_bot.db"), isolation_level=None)
 db.row_factory = sqlite3.Row
 db.executescript("""
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT, username TEXT,
