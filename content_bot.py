@@ -17,7 +17,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (BufferedInputFile, CallbackQuery, ChatJoinRequest,
                            InlineKeyboardButton, InlineKeyboardMarkup, Message)
 
-TOKEN = os.environ["9094885093:AAH-Cbzahv5wXEnGYDu95e5I_fTmVa17Px8"]
+TOKEN = "9094885093:AAH-Cbzahv5wXEnGYDu95e5I_fTmVa17Px8"
 OWNER = int(os.environ["8760574602"])
 OWNER_USERNAME = os.environ["phtalic"].lstrip("@")
 LOG = int(os.environ["-1006079372225"])
