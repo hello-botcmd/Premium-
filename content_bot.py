@@ -14,13 +14,13 @@ from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import (BufferedInputFile, CallbackQuery, ChatJoinRequest, CopyTextButton,
+from aiogram.types import (BufferedInputFile, CallbackQuery, ChatJoinRequest, CopyTextButton, InputMediaPhoto,
                            InlineKeyboardButton, InlineKeyboardMarkup, Message)
 
-TOKEN = "9094885093:AAG5LYVHTbdgLXE91iaUDXGUMIWDEkY447Q"
-OWNERS = {8760574602}
-OWNER_USERNAME = "phtalic"
-LOG = -1006079372225
+TOKEN = os.environ["BOT_TOKEN"]
+OWNERS = {int(x) for x in (os.environ.get("OWNER_IDS") or os.environ["OWNER_ID"]).split(",") if x.strip()}
+OWNER_USERNAME = os.environ["OWNER_USERNAME"].lstrip("@")
+LOG = int(os.environ["LOG_CHAT_ID"])
 IST = timezone(timedelta(hours=5, minutes=30))
 
 bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
@@ -45,6 +45,11 @@ CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS pays(user_id INTEGER PRIMARY KEY, plan INTEGER, amt INTEGER, disc INTEGER,
   msg_id INTEGER, expires INTEGER);
 """)
+
+try:
+    db.execute("ALTER TABLE users ADD COLUMN menu INTEGER")
+except sqlite3.OperationalError:
+    pass  # column already exists
 
 def q(sql, *a): return db.execute(sql, a)
 def one(sql, *a): return q(sql, *a).fetchone()
@@ -151,9 +156,78 @@ async def send(uid, text, markup=None):
         logging.warning("send %s: %s", uid, x)
         return False
 
+def menu_id(uid):
+    x = one("SELECT menu FROM users WHERE id=?", uid)
+    return x["menu"] if x else None
+
+async def delete(chat, msg_id):
+    if msg_id:
+        try: await bot.delete_message(chat, msg_id)
+        except TelegramAPIError: pass
+
+async def clean(m):
+    await delete(m.chat.id, m.message_id)
+
+async def screen(uid, text, markup=None, photo=None, fresh=False):
+    """The single menu message: edit it, or replace it when it can't be edited."""
+    old = menu_id(uid)
+    if old and not fresh:
+        try:
+            if photo:
+                await bot.edit_message_media(chat_id=uid, message_id=old, reply_markup=markup,
+                                             media=InputMediaPhoto(media=photo, caption=text))
+            else:
+                await bot.edit_message_text(text=text, chat_id=uid, message_id=old, reply_markup=markup)
+            return old
+        except TelegramAPIError as x:
+            if "not modified" in str(x):
+                return old
+    try:
+        if photo:
+            sent = await bot.send_photo(uid, photo, caption=text, reply_markup=markup)
+        else:
+            sent = await bot.send_message(uid, text, reply_markup=markup)
+    except TelegramAPIError as x:
+        logging.warning("screen %s: %s", uid, x)
+        return None
+    await delete(uid, old)
+    q("UPDATE users SET menu=? WHERE id=?", sent.message_id, uid)
+    return sent.message_id
+
+async def adopt(c):
+    """Treat the message whose button was tapped as the menu."""
+    old = menu_id(c.from_user.id)
+    if old != c.message.message_id:
+        await delete(c.from_user.id, old)
+        q("UPDATE users SET menu=? WHERE id=?", c.message.message_id, c.from_user.id)
+
+async def notify(uid, text, btns=()):
+    state = dp.fsm.get_context(bot, chat_id=uid, user_id=uid)
+    busy = await state.get_state() or one("SELECT 1 FROM pays WHERE user_id=?", uid)
+    if busy:  # don't overwrite a payment or input in progress
+        return await send(uid, text, kb([], list(btns) + [B("OK", "ok", "dismiss", "success")]))
+    await screen(uid, text, kb([], list(btns) + [B("Main Menu", "back", "home")]), fresh=True)
+
 async def notify_owners(text):
     for owner in OWNERS:
-        await send(owner, text)
+        await send(owner, text, kb([], [B("OK", "ok", "dismiss", "success")]))
+
+async def post_card(photo, caption, markup):
+    """Log group first; if Telegram refuses it, send the card to every owner."""
+    try:
+        return await bot.send_photo(LOG, photo, caption=caption, reply_markup=markup)
+    except TelegramAPIError as err:
+        logging.error("log group: %s", err)
+        reason = str(err)
+    sent = None
+    for owner in OWNERS:
+        try:
+            sent = await bot.send_photo(owner, photo, caption=caption, reply_markup=markup)
+        except TelegramAPIError as err:
+            logging.warning("owner %s: %s", owner, err)
+    if sent:
+        await notify_owners(f"Log group failed: {escape(reason)}. Payment sent to owners here instead.")
+    return sent
 
 async def is_member(chat, uid):
     try:
@@ -186,8 +260,8 @@ async def let_in(oid):
         q("UPDATE orders SET expires=? WHERE id=?", now() + o["minutes"] * 60, oid)
     await revoke(o)
     until = one("SELECT expires FROM orders WHERE id=?", oid)["expires"]
-    await send(o["user_id"], f"{e('party')} <b>Access activated!</b>\n{e('crown')} "
-               f"{escape(o['content'])}\n{e('cal')} Valid till: <b>{when(until)}</b>")
+    await notify(o["user_id"], f"{e('party')} <b>Access activated!</b>\n{e('crown')} "
+                 f"{escape(o['content'])}\n{e('cal')} Valid till: <b>{when(until)}</b>")
     return True
 
 # ───────────── start & menus ─────────────
@@ -226,16 +300,20 @@ async def start(m: Message, command: CommandObject, state: FSMContext):
         bonus = int(get("bonus", "0"))
         q("UPDATE users SET referrer=? WHERE id=?", int(ref), u.id)
         q("UPDATE users SET refs=refs+1, balance=balance+? WHERE id=?", bonus, int(ref))
-        await send(int(ref), f"{e('party')} <b>Referral successful!</b>\n{escape(u.full_name)} joined "
+        await notify(int(ref), f"{e('party')} <b>Referral successful!</b>\n{escape(u.full_name)} joined "
                    f"using your link.\n{e('gift')} ₹{bonus} added to your discount.")
-    text, markup = home_view(u)
-    await m.answer(text, reply_markup=markup)
+    q("DELETE FROM pays WHERE user_id=?", u.id)
+    await screen(u.id, *home_view(u), fresh=True)
+    await clean(m)
 
 async def show(c: CallbackQuery, text, markup):
-    try:
-        await c.message.edit_text(text, reply_markup=markup)
-    except TelegramAPIError:
-        await c.message.answer(text, reply_markup=markup)
+    await adopt(c)
+    await screen(c.from_user.id, text, markup)
+
+@r.callback_query(F.data == "dismiss")
+async def dismiss(c: CallbackQuery):
+    await c.answer()
+    await delete(c.from_user.id, c.message.message_id)
 
 @r.callback_query(F.data.in_({"home", "plans", "ref", "profile", "help"}))
 async def menus(c: CallbackQuery, state: FSMContext):
@@ -243,6 +321,7 @@ async def menus(c: CallbackQuery, state: FSMContext):
     await state.clear()
     u = c.from_user
     save_user(u)
+    q("DELETE FROM pays WHERE user_id=?", u.id)
     markup = kb([], [back()])
     if c.data == "home":
         text, markup = home_view(u)
@@ -281,6 +360,10 @@ async def menus(c: CallbackQuery, state: FSMContext):
                 f"{e('id')} Purchases: <b>{s['n']}</b>\n{e('money')} Total spent: <b>₹{s['t']}</b>\n"
                 f"{e('gift')} Total saved: <b>₹{s['d']}</b>\n{e('users')} Referrals: <b>{x['refs']}</b>\n\n"
                 f"<b>Active access</b>\n{active}")
+        waiting = rows("SELECT content, link FROM orders WHERE user_id=? AND joined=0 AND link IS NOT NULL "
+                       "AND status IN ('pending','approved')", u.id)
+        markup = kb([], [B(f"Join {o['content']}", "link", url=o["link"], style="success")
+                         for o in waiting] + [back()])
     else:
         steps = ["Select your desired plan", "Scan the payment QR code", "Complete the payment in your UPI app",
                  "Upload the payment screenshot", "Submit your UTR / Transaction ID",
@@ -294,42 +377,42 @@ async def buy(c: CallbackQuery, state: FSMContext):
     await c.answer()
     save_user(c.from_user)
     uid = c.from_user.id
+    await adopt(c)
+    q("DELETE FROM pays WHERE user_id=?", uid)
+    await state.clear()
+    home = kb([], [back("plans")])
     p = one("SELECT * FROM plans WHERE id=? AND active=1", int(c.data[4:]))
     if not p:
-        return await c.message.answer("This content is no longer available.")
+        return await screen(uid, "This content is no longer available.", home)
 
     if get("mode") == "free":
         if one("SELECT 1 FROM orders WHERE user_id=? AND chat_id=? AND kind='free' AND (joined=1 OR status!='approved')",
                uid, p["chat_id"]):
-            return await c.message.answer("You have already used your free access for this content.")
+            return await screen(uid, "You have already used your free access for this content.", home)
         if await is_member(p["chat_id"], uid):
-            return await c.message.answer("You already have access to this channel.")
+            return await screen(uid, "You already have access to this channel.", home)
         mins = int(get("free_min", "10"))
         q("DELETE FROM orders WHERE user_id=? AND chat_id=? AND kind='free' AND joined=0", uid, p["chat_id"])
         oid = q("INSERT INTO orders(user_id,chat_id,content,amount,days,minutes,kind,status,created) "
                 "VALUES(?,?,?,0,0,?,'free','approved',?)", uid, p["chat_id"], p["name"], mins, now()).lastrowid
         link = await make_link(p["chat_id"], uid, oid)
-        return await c.message.answer(f"{e('party')} Free access for <b>{mins} minutes</b>.\nSend a join request:",
-                                      reply_markup=kb([], [B("Join Channel", "link", url=link, style="success")]))
+        return await screen(uid, f"{e('party')} Free access for <b>{mins} minutes</b>.\nSend a join request:",
+                                      kb([], [B("Join Channel", "link", url=link, style="success"), back()]))
 
     upi = get("upi")
     if not upi:
-        return await c.message.answer("Payments are not set up yet. Please contact the owner.")
+        return await screen(uid, "Payments are not set up yet. Please contact the owner.", home)
     bal = one("SELECT balance FROM users WHERE id=?", uid)["balance"]
     disc = max(0, min(bal, p["price"] - 1))
     amt = p["price"] - disc
     uri = f"upi://pay?pa={quote(upi, safe='@')}&pn={quote(OWNER_USERNAME)}&am={amt}&cu=INR&tn={quote(p['name'][:30])}"
     buf = io.BytesIO()
     qrcode.make(uri).save(buf, format="PNG")
-    old = one("SELECT msg_id FROM pays WHERE user_id=?", uid)
-    if old:
-        try: await bot.delete_message(uid, old["msg_id"])
-        except TelegramAPIError: pass
     expires = now() + QR_MINUTES * 60
     await state.set_state(Buy.pay)
     await state.set_data({"plan": p["id"], "amt": amt, "disc": disc})
     price = f"<s>₹{p['price']}</s> <b>₹{amt}</b> (saved ₹{disc})" if disc else f"<b>₹{amt}</b>"
-    sent = await c.message.answer_photo(BufferedInputFile(buf.getvalue(), "upi.png"), caption=(
+    msg_id = await screen(uid, (
         f"{e('card')} <b>Payment Instructions</b>\n{LINE}\n\n"
         f"<blockquote>{e('crown')} Content: <b>{escape(p['name'])}</b>\n"
         f"{e('cal')} Duration: {p['days']} days\n{e('money')} Amount: {price}\n"
@@ -338,18 +421,18 @@ async def buy(c: CallbackQuery, state: FSMContext):
         f"{e('n3')} Send the payment screenshot here {e('cam')}\n"
         f"{e('n4')} Then send your UTR / Transaction ID\n\n"
         f"{e('wait')} <b>QR valid for {QR_MINUTES} minutes</b> (till {when(expires)})"),
-        reply_markup=kb([], [B("Payment Done", "ok", "paid", "success"),
-                             B("Close Transaction", "no", "cancel", "danger")]))
-    q("INSERT OR REPLACE INTO pays VALUES(?,?,?,?,?,?)", uid, p["id"], amt, disc, sent.message_id, expires)
+        kb([], [B("Payment Done", "ok", "paid", "success"),
+                B("Close Transaction", "no", "cancel", "danger")]),
+        photo=BufferedInputFile(buf.getvalue(), "upi.png"))
+    if msg_id:
+        q("INSERT OR REPLACE INTO pays VALUES(?,?,?,?,?,?)", uid, p["id"], amt, disc, msg_id, expires)
 
 @r.callback_query(F.data == "cancel")
 async def cancel(c: CallbackQuery, state: FSMContext):
     await c.answer("Transaction closed")
-    q("DELETE FROM pays WHERE user_id=? AND msg_id=?", c.from_user.id, c.message.message_id)
+    q("DELETE FROM pays WHERE user_id=?", c.from_user.id)
     await state.clear()
-    await c.message.delete()
-    text, markup = home_view(c.from_user)
-    await c.message.answer(text, reply_markup=markup)
+    await show(c, *home_view(c.from_user))
 
 @r.callback_query(F.data == "paid")
 async def paid(c: CallbackQuery, state: FSMContext):
@@ -362,7 +445,13 @@ async def paid(c: CallbackQuery, state: FSMContext):
     await c.answer()
     await state.set_state(Buy.shot)
     await state.set_data({"plan": x["plan"], "amt": x["amt"], "disc": x["disc"]})
-    await c.message.answer(f"{e('cam')} <b>Send your payment screenshot now.</b>")
+    if "screenshot now" not in (c.message.caption or ""):
+        try:
+            await c.message.edit_caption(
+                caption=c.message.html_text + f"\n\n{e('cam')} <b>Send your payment screenshot now.</b>",
+                reply_markup=kb([], [B("Close Transaction", "no", "cancel", "danger")]))
+        except TelegramAPIError as err:
+            logging.warning("caption: %s", err)
 
 # ───────────── owner panel ─────────────
 def panel_view():
@@ -392,6 +481,7 @@ PROMPTS = {
 async def panel(c: CallbackQuery, state: FSMContext):
     await c.answer()
     await state.clear()
+    q("DELETE FROM pays WHERE user_id=?", c.from_user.id)
     a = c.data.removeprefix("o:")
     done = "status IN ('approved','expired','kickfail') AND kind='paid'"
     if a == "panel":
@@ -418,18 +508,26 @@ async def panel(c: CallbackQuery, state: FSMContext):
     await state.set_data({"a": a})
     await show(c, PROMPTS[a], kb([], [back("panel")]))
 
+async def panel_note(uid, note, back_only=False):
+    if back_only:
+        return await screen(uid, note, kb([], [back("panel")]))
+    text, markup = panel_view()
+    await screen(uid, f"{note}\n\n{text}", markup)
+
 @r.message(Command("broadcast"), F.from_user.id.in_(OWNERS))
 async def broadcast_cmd(m: Message, command: CommandObject):
     if m.reply_to_message:
-        return await broadcast(m, m.reply_to_message.message_id)
-    if not command.args:
-        return await m.answer("Use /broadcast your message, or reply to a message with /broadcast")
-    body = m.html_text.split(maxsplit=1)[1]
-    n = 0
-    for u in rows("SELECT id FROM users WHERE banned=0"):
-        n += await send(u["id"], body)
-        await asyncio.sleep(0.05)
-    await m.answer(f"{e('ok')} Sent to {n} users.")
+        await broadcast(m, m.reply_to_message.message_id)
+    elif command.args:
+        body = m.html_text.split(maxsplit=1)[1]
+        n = 0
+        for u in rows("SELECT id FROM users WHERE banned=0"):
+            n += await send(u["id"], body)
+            await asyncio.sleep(0.05)
+        await panel_note(m.from_user.id, f"{e('ok')} Sent to {n} users.")
+    else:
+        await panel_note(m.from_user.id, "Use /broadcast your message, or reply to a message with /broadcast")
+    await clean(m)
 
 async def broadcast(m, msg_id):
     n = 0
@@ -442,7 +540,7 @@ async def broadcast(m, msg_id):
         except TelegramAPIError:
             pass
         await asyncio.sleep(0.05)
-    await m.answer(f"{e('ok')} Sent to {n} users.")
+    await panel_note(m.from_user.id, f"{e('ok')} Sent to {n} users.")
 
 @r.message(Command("setemoji"), F.from_user.id.in_(OWNERS))
 async def set_emoji(m: Message):
@@ -456,21 +554,26 @@ async def set_emoji(m: Message):
             put("emo_" + key, x.custom_emoji_id)
             saved.append(key)
     if saved:
-        return await m.answer("Saved: " + ", ".join(f"{e(k)} {k}" for k in saved))
-    await m.answer("Send one line per emoji:\n<code>/setemoji\ncrown [premium emoji]\ngem [premium emoji]</code>\n\n"
-                   "Keys:\n" + "  ".join(f"{v} <code>{k}</code>" for k, v in EMOJI.items()))
+        await clean(m)
+        return await panel_note(m.from_user.id, "Saved: " + ", ".join(f"{e(k)} {k}" for k in saved))
+    await clean(m)
+    await panel_note(m.from_user.id, "Send one line per emoji:\n<code>/setemoji\ncrown [premium emoji]\ngem [premium emoji]</code>\n\n"
+                   "Keys:\n" + "  ".join(f"{v} <code>{k}</code>" for k, v in EMOJI.items()), True)
 
 @r.message(Command("resetemoji"), F.from_user.id.in_(OWNERS))
 async def reset_emoji(m: Message):
     q("DELETE FROM settings WHERE k LIKE 'emo_%'")
-    await m.answer(f"{e('ok')} Default premium emojis restored.")
+    await clean(m)
+    await panel_note(m.from_user.id, f"{e('ok')} Default premium emojis restored.")
 
 @r.message(Command("emoji"), F.from_user.id.in_(OWNERS))
 async def toggle_emoji(m: Message, command: CommandObject):
     if command.args not in ("on", "off"):
-        return await m.answer("Use /emoji on or /emoji off")
+        await clean(m)
+        return await panel_note(m.from_user.id, "Use /emoji on or /emoji off")
     put("emo_off", int(command.args == "off"))
-    await m.answer(f"Premium emojis turned {command.args}.")
+    await clean(m)
+    await panel_note(m.from_user.id, f"Premium emojis turned {command.args}.")
 
 @r.message(StateFilter(Owner.wait), F.from_user.id.in_(OWNERS))
 async def owner_input(m: Message, state: FSMContext):
@@ -478,34 +581,36 @@ async def owner_input(m: Message, state: FSMContext):
     t = (m.text or "").strip()
     if a == "cast":
         await state.clear()
-        return await broadcast(m, m.message_id)
+        await broadcast(m, m.message_id)
+        return await clean(m)
+    await clean(m)
     if a in ("add", "remove"):
         try:
             chat, name, price, days = [x.strip() for x in t.split("|")]
             chat, price, days = int(chat), int(price), int(days)
             assert name and price > 0 and days > 0
         except (ValueError, AssertionError):
-            return await m.answer("Wrong format. Example:\n<code>-1001234567890 | VIP | 99 | 30</code>")
+            return await panel_note(m.from_user.id, "Wrong format. Example:\n<code>-1001234567890 | VIP | 99 | 30</code>", True)
         if a == "add":
             try:
                 me = await bot.get_chat_member(chat, bot.id)
                 assert me.status == "administrator" and me.can_invite_users and me.can_restrict_members
             except (TelegramAPIError, AssertionError):
-                return await m.answer("Bot must be admin there with invite and ban rights.")
+                return await panel_note(m.from_user.id, "Bot must be admin there with invite and ban rights.", True)
             q("INSERT INTO plans(chat_id,name,price,days) VALUES(?,?,?,?)", chat, name, price, days)
         elif not q("UPDATE plans SET active=0 WHERE chat_id=? AND name=? AND price=? AND days=? AND active=1",
                    chat, name, price, days).rowcount:
-            return await m.answer("No matching content found.")
+            return await panel_note(m.from_user.id, "No matching content found.", True)
     elif a == "upi":
         if not re.fullmatch(r"[\w.\-]{2,}@[A-Za-z][\w.\-]+", t):
-            return await m.answer("That doesn't look like a UPI ID.")
+            return await panel_note(m.from_user.id, "That doesn't look like a UPI ID.", True)
         put("upi", t)
     else:
         if not t.isdigit() or (a == "free" and int(t) < 1):
-            return await m.answer("Send a valid number.")
+            return await panel_note(m.from_user.id, "Send a valid number.", True)
         if a in ("ban", "unban"):
             if int(t) in OWNERS:
-                return await m.answer("Owners can't be banned.")
+                return await panel_note(m.from_user.id, "Owners can't be banned.", True)
             q("INSERT OR IGNORE INTO users(id) VALUES(?)", int(t))
             q("UPDATE users SET banned=? WHERE id=?", int(a == "ban"), int(t))
         elif a == "bonus":
@@ -514,73 +619,84 @@ async def owner_input(m: Message, state: FSMContext):
             put("free_min", int(t))
             put("mode", "free")
     await state.clear()
-    await m.answer(f"{e('ok')} Done.")
-    text, markup = panel_view()
-    await m.answer(text, reply_markup=markup)
+    await panel_note(m.from_user.id, f"{e('ok')} Done.")
 
 # ───────────── screenshot & UTR ─────────────
+def close_kb():
+    return kb([], [B("Close Transaction", "no", "cancel", "danger")])
+
 @r.message(StateFilter(Buy.shot), F.photo)
 async def screenshot(m: Message, state: FSMContext):
-    x = one("SELECT * FROM pays WHERE user_id=? AND expires>?", m.from_user.id, now())
+    uid = m.from_user.id
+    x = one("SELECT * FROM pays WHERE user_id=? AND expires>?", uid, now())
     if not x:
-        return await m.answer(f"{e('wait')} No active payment. Select a plan again. "
-                              "If you already paid, contact the owner.")
-    try:
-        sent = await bot.send_photo(LOG, m.photo[-1].file_id, caption=(
-            f"{e('cam')} Screenshot from <a href='tg://user?id={m.from_user.id}'>{escape(m.from_user.full_name)}</a>"
-            f" (<code>{m.from_user.id}</code>)"))
-    except TelegramAPIError as err:
-        await notify_owners(f"Log group error: {escape(str(err))}. Check LOG_CHAT_ID.")
-        return await m.answer("Could not submit right now. Please contact the owner.")
-    await state.set_data({"plan": x["plan"], "amt": x["amt"], "disc": x["disc"],
-                          "shot": m.photo[-1].file_id, "shot_msg": sent.message_id})
-    q("DELETE FROM pays WHERE user_id=?", m.from_user.id)
+        await state.clear()
+        await screen(uid, f"{e('wait')} No active payment. Already paid? Contact the owner.", kb([], [back()]))
+        return await clean(m)
+    await state.set_data({"plan": x["plan"], "amt": x["amt"], "disc": x["disc"], "shot": m.photo[-1].file_id})
+    q("DELETE FROM pays WHERE user_id=?", uid)
     await state.set_state(Buy.utr)
-    await m.answer(f"{e('id')} Now send your UTR / Transaction ID.")
+    # QR and instructions are replaced here
+    await screen(uid, f"{e('id')} <b>Screenshot received.</b>\nNow send your UTR / Transaction ID.", close_kb())
+    await clean(m)
 
 @r.message(StateFilter(None, Buy.pay), F.photo)
-async def tap_first(m: Message):
-    if one("SELECT 1 FROM pays WHERE user_id=? AND expires>?", m.from_user.id, now()):
-        return await m.answer(f"{e('ok')} Tap <b>Payment Done</b> under the QR first, then send the screenshot.")
-    await m.answer(f"{e('wait')} No active payment. Select a plan first. Already paid? Contact the owner.")
-
-@r.message(StateFilter(Buy.shot))
-async def need_photo(m: Message):
-    await m.answer(f"{e('cam')} Please send the screenshot as a photo.")
+async def early_photo(m: Message):
+    x = one("SELECT 1 FROM pays WHERE user_id=? AND expires>?", m.from_user.id, now())
+    await clean(m)
+    if x:
+        return await send(m.from_user.id, f"{e('ok')} Tap <b>Payment Done</b> first, then send the screenshot.",
+                          kb([], [B("OK", "ok", "dismiss", "success")]))
+    await screen(m.from_user.id, f"{e('wait')} No active payment. Select a plan first.", kb([], [back()]))
 
 @r.message(StateFilter(Buy.utr), F.text)
 async def utr(m: Message, state: FSMContext):
-    code = m.text.strip()
+    code, uid = m.text.strip(), m.from_user.id
+    await clean(m)
     if not re.fullmatch(r"[A-Za-z0-9]{10,30}", code):
-        return await m.answer("Invalid UTR. Send the transaction ID only (usually 12 digits).")
+        return await screen(uid, "Invalid UTR. Send the transaction ID only (usually 12 digits).", close_kb())
     if one("SELECT 1 FROM orders WHERE utr=? AND status!='rejected'", code):
-        return await m.answer("This UTR was already submitted.")
-    d, uid = await state.get_data(), m.from_user.id
+        return await screen(uid, "This UTR was already submitted. Check it and send again.", close_kb())
+    d = await state.get_data()
     p = one("SELECT * FROM plans WHERE id=?", d["plan"])
+    home = kb([], [back()])
     if d["disc"] and not q("UPDATE users SET balance=balance-? WHERE id=? AND balance>=?",
                            d["disc"], uid, d["disc"]).rowcount:
         await state.clear()
-        return await m.answer("Your discount changed. Contact the owner with your UTR.")
+        return await screen(uid, "Your discount changed. Contact the owner with your UTR.", home)
     t = now()
     oid = q("INSERT INTO orders(user_id,chat_id,content,amount,discount,days,kind,status,shot,utr,created) "
             "VALUES(?,?,?,?,?,?,'paid','pending',?,?,?)", uid, p["chat_id"], p["name"], d["amt"], d["disc"],
             p["days"], d["shot"], code, t).lastrowid
     await state.clear()
-    log = await bot.send_message(LOG, (
+    log = await post_card(d["shot"], (
         f"{e('card')} <b>Payment No: #{oid}</b>\n{LINE}\n"
         f"{e('user')} <a href='tg://user?id={uid}'>{escape(m.from_user.full_name)}</a> (<code>{uid}</code>)\n"
         f"{e('crown')} Content: {escape(p['name'])}\n{e('money')} Amt: ₹{d['amt']} (discount ₹{d['disc']})\n"
         f"{e('cal')} Days: {p['days']}\n{e('id')} UTR: <code>{code}</code>\n{e('wait')} Time: {when(t)}"),
-        reply_to_message_id=d["shot_msg"],
-        reply_markup=kb([B("Accept", "ok", f"ok:{oid}", "success"), B("Reject", "no", f"no:{oid}", "danger")]))
+        kb([B("Accept", "ok", f"ok:{oid}", "success"), B("Reject", "no", f"no:{oid}", "danger")]))
+    if not log:
+        q("DELETE FROM orders WHERE id=?", oid)
+        q("UPDATE users SET balance=balance+? WHERE id=?", d["disc"], uid)
+        return await screen(uid, "Could not submit. Please contact the owner with your UTR.", home)
     q("UPDATE orders SET log_msg=? WHERE id=?", log.message_id, oid)
     try:
         link = await make_link(p["chat_id"], uid, oid)
     except TelegramAPIError as x:
         await notify_owners(f"Could not create link for order #{oid}: {escape(str(x))}")
-        return await m.answer(f"{e('wait')} Submitted. The owner will send your access shortly.")
-    await m.answer(f"{e('wait')} <b>Submitted!</b> Send a request on this link and wait for admin approval.",
-                   reply_markup=kb([], [B("Send Join Request", "link", url=link, style="success")]))
+        return await screen(uid, f"{e('wait')} Submitted. The owner will send your access shortly.", home)
+    await screen(uid, f"{e('wait')} <b>Submitted!</b> Send a request on this link and wait for admin approval.",
+                 kb([], [B("Send Join Request", "link", url=link, style="success"), back()]))
+
+@r.message(StateFilter(Buy.shot))
+async def need_photo(m: Message):
+    await clean(m)
+    await send(m.from_user.id, f"{e('cam')} Please send the screenshot as a photo.",
+               kb([], [B("OK", "ok", "dismiss", "success")]))
+
+@r.message()
+async def stray(m: Message):
+    await clean(m)
 
 @dp.callback_query(F.data.regexp(r"^(ok|no):\d+$"))
 async def review(c: CallbackQuery):
@@ -597,14 +713,16 @@ async def review(c: CallbackQuery):
                    o["user_id"], o["chat_id"], o["id"])["x"] or 0
         q("UPDATE orders SET expires=? WHERE id=?", max(last, now()) + o["days"] * 86400, o["id"])
         if not await let_in(o["id"]):
-            await send(o["user_id"], f"{e('ok')} Payment approved! Open your join link now to enter.")
+            await notify(o["user_id"], f"{e('ok')} Payment approved! Send your join request to enter.",
+                         [B("Send Join Request", "link", url=o["link"], style="success")] if o["link"] else [])
     else:
         q("UPDATE users SET balance=balance+? WHERE id=?", o["discount"], o["user_id"])
         try: await bot.decline_chat_join_request(o["chat_id"], o["user_id"])
         except TelegramAPIError: pass
         await revoke(o)
-        await send(o["user_id"], f"{e('no')} Payment #{oid} was rejected. Contact the owner if this is a mistake.")
-    await c.message.edit_text(c.message.html_text + f"\n\n{e('ok' if act == 'ok' else 'no')} <b>{status.upper()}</b> by {escape(c.from_user.full_name)}")
+        await notify(o["user_id"], f"{e('no')} Payment #{oid} was rejected. Contact the owner if this is a mistake.")
+    edit = c.message.edit_caption if c.message.photo else c.message.edit_text
+    await edit(**{"caption" if c.message.photo else "text": c.message.html_text + f"\n\n{e('ok' if act == 'ok' else 'no')} <b>{status.upper()}</b> by {escape(c.from_user.full_name)}"})
 
 @dp.chat_join_request()
 async def join(req: ChatJoinRequest):
@@ -638,12 +756,11 @@ async def expire_qr():
         state = dp.fsm.get_context(bot, chat_id=uid, user_id=uid)
         if await state.get_state() in (Buy.pay.state, Buy.shot.state):
             await state.clear()
-        try: await bot.delete_message(uid, x["msg_id"])
-        except TelegramAPIError: pass
-        await send(uid, f"{e('wait')} <b>QR Expired</b>\n{LINE}\n\nThis payment session has closed. "
-                        "Please do not pay on the old QR.\nAlready paid? Contact the owner.",
-                   kb([], [B("Retry Again", "retry", f"buy:{x['plan']}", "success"),
-                           B("Contact Owner", "phone", url=f"https://t.me/{OWNER_USERNAME}", style="danger")]))
+        await screen(uid, f"{e('wait')} <b>QR Expired</b>\n{LINE}\n\nThis payment session has closed. "
+                          "Please do not pay on the old QR.\nAlready paid? Contact the owner.",
+                     kb([], [B("Retry Again", "retry", f"buy:{x['plan']}", "success"),
+                             B("Contact Owner", "phone", url=f"https://t.me/{OWNER_USERNAME}", style="danger"),
+                             back()]), fresh=True)
 
 async def expiry_loop():
     while True:
@@ -656,7 +773,7 @@ async def expiry_loop():
                     await bot.ban_chat_member(o["chat_id"], o["user_id"])
                     await bot.unban_chat_member(o["chat_id"], o["user_id"], only_if_banned=True)
                     await revoke(o)
-                    await send(o["user_id"], f"{e('wait')} Your access to <b>{escape(o['content'])}</b> has ended.")
+                    await notify(o["user_id"], f"{e('wait')} Your access to <b>{escape(o['content'])}</b> has ended.")
                 q("UPDATE orders SET status='expired' WHERE id=?", o["id"])
             except TelegramAPIError as x:
                 q("UPDATE orders SET status='kickfail' WHERE id=?", o["id"])
