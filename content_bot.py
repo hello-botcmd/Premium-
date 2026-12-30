@@ -18,7 +18,7 @@ from aiogram.types import (BufferedInputFile, CallbackQuery, ChatJoinRequest, Co
                            InlineKeyboardButton, InlineKeyboardMarkup, Message)
 
 TOKEN = "9094885093:AAG5LYVHTbdgLXE91iaUDXGUMIWDEkY447Q"
-OWNERS = 8760574602
+OWNERS = {8760574602}
 OWNER_USERNAME = "phtalic"
 LOG = -1006079372225
 IST = timezone(timedelta(hours=5, minutes=30))
