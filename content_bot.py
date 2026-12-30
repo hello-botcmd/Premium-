@@ -14,9 +14,8 @@ from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import (BufferedInputFile, CallbackQuery, ChatJoinRequest,
+from aiogram.types import (BufferedInputFile, CallbackQuery, ChatJoinRequest, CopyTextButton,
                            InlineKeyboardButton, InlineKeyboardMarkup, Message)
-
 TOKEN = "9094885093:AAG5LYVHTbdgLXE91iaUDXGUMIWDEkY447Q"
 OWNER = 8760574602
 OWNER_USERNAME = "phtalic"
@@ -42,6 +41,8 @@ CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, user_id INTEGER, chat_
   kind TEXT, status TEXT, shot TEXT, utr TEXT, link TEXT, joined INTEGER DEFAULT 0,
   created INTEGER, expires INTEGER, log_msg INTEGER);
 CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS pays(user_id INTEGER PRIMARY KEY, plan INTEGER, amt INTEGER, disc INTEGER,
+  msg_id INTEGER, expires INTEGER);
 """)
 
 def q(sql, *a): return db.execute(sql, a)
@@ -55,22 +56,70 @@ def now(): return int(time.time())
 def when(ts): return datetime.fromtimestamp(ts, IST).strftime("%d %b %Y, %I:%M %p IST")
 
 # ───────────── premium emojis & buttons ─────────────
-EMOJI = {
-    "wave": "👋", "crown": "👑", "gem": "💎", "cal": "📅", "money": "💰", "bank": "🏦",
-    "card": "💳", "cam": "📸", "id": "🧾", "gift": "🎁", "party": "🎉", "users": "👥",
-    "user": "👤", "help": "📖", "phone": "📞", "panel": "⚙️", "chart": "📊", "sales": "📈",
-    "add": "➕", "remove": "➖", "ban": "🚫", "unban": "♻️", "mode": "🔁", "cast": "📢",
-    "ok": "✅", "no": "❌", "wait": "⏳", "link": "🔗", "back": "🔙", "fire": "🔥",
-}
+QR_MINUTES = 30
+# key: (normal emoji, premium custom emoji id)
+_E = """wave 👋 6041921818896372382
+crown 👑 5805553606635559688
+gem 💎 5776023601941582822
+cal 📅 5890937706803894250
+money 💰 5778421276024509124
+bank 🏧 5879814368572478751
+card 💳 5447453226498552490
+cam 📸 5881806211195605908
+id 📝 5778299625370817409
+gift 🎁 5773677501825945508
+party 🎉 6041731551845159060
+users 👥 6032609071373226027
+user 👤 6032994772321309200
+help 📖 6037286673010660132
+phone 📞 6039605143601680423
+panel ⚙️ 5904258298764334001
+chart 📊 5936143551854285132
+sales 📈 5938539885907415367
+add ➕ 6032924188828767321
+remove 🗑 6039522349517115015
+ban 🚫 5938215362473496448
+unban 🔓 6037496202990194718
+mode 🔁 6030657343744644592
+cast 📢 6021418126061605425
+ok ✅ 5774022692642492953
+no ❌ 5774077015388852135
+wait ⏰ 5850317551090800862
+link 🔗 6028171274939797252
+back ⬅️ 6039539366177541657
+fire ⚡️ 5920515922505765329
+star ⭐️ 6028338546736107668
+shield 🛡 6030537007350944596
+lock 🔒 6037249452824072506
+spark ✨ 5890925363067886150
+copy 📋 5445260044398524944
+retry 🔄 5769248574499983619
+n1 1️⃣ 5794164805065514131
+n2 2️⃣ 5794085322400733645
+n3 3️⃣ 5794280000383358988
+n4 4️⃣ 5794241397217304511
+n5 5️⃣ 5793985348446984682
+n6 6️⃣ 5794324702402976226
+n7 7️⃣ 5793942849745591465"""
+EMOJI, PREMIUM = {}, {}
+for _line in _E.splitlines():
+    _k, _c, _i = _line.split()
+    EMOJI[_k], PREMIUM[_k] = _c, _i
+
+def emoji_id(k):
+    if get("emo_off") == "1":
+        return None
+    return get("emo_" + k) or PREMIUM[k]
 
 def e(k):
-    i = get("emo_" + k)
+    i = emoji_id(k)
     return f'<tg-emoji emoji-id="{i}">{EMOJI[k]}</tg-emoji>' if i else EMOJI[k]
 
-def B(text, emo, data=None, style="primary", url=None):
-    icon = get("emo_" + emo) or None
+def B(text, emo, data=None, style="primary", url=None, copy=None):
+    icon = emoji_id(emo)
     return InlineKeyboardButton(text=text if icon else f"{EMOJI[emo]} {text}",
-        icon_custom_emoji_id=icon, style=style, callback_data=data, url=url)
+        icon_custom_emoji_id=icon, style=style, callback_data=data, url=url,
+        copy_text=CopyTextButton(text=copy) if copy else None)
 
 def kb(btns, extra=()):
     grid = [btns[i:i + 2] for i in range(0, len(btns), 2)]
@@ -138,17 +187,27 @@ async def let_in(oid):
 
 # ───────────── start & menus ─────────────
 def home_view(u):
+    x = one("SELECT refs, balance FROM users WHERE id=?", u.id)
+    refs, bal = (x["refs"], x["balance"]) if x else (0, 0)
     free = get("mode") == "free"
-    text = (f"{e('wave')} Welcome, <a href='tg://user?id={u.id}'>{escape(u.first_name)}</a>!\n"
-            f"{LINE}\n{e('gem')} <b>Premium Content Hub</b>\n\n"
-            f"{e('crown')} Exclusive private channels\n{e('card')} Easy UPI payment\n"
-            f"{e('gift')} Refer friends, earn discounts\n{e('ok')} Verified access\n{LINE}\n"
-            + (f"{e('fire')} <b>FREE MODE is ON!</b>" if free else f"{e('fire')} Choose an option below"))
-    btns = [B("Plans / Content", "gem", "plans", "success"), B("My Referral", "gift", "ref"),
-            B("My Profile", "user", "profile"), B("Help", "help", "help")]
-    extra = [B("Contact Owner", "phone", url=f"https://t.me/{OWNER_USERNAME}", style="success")]
+    status = (f"{e('fire')} <b>FREE ACCESS MODE IS LIVE!</b>" if free
+              else f"{e('fire')} <b>Premium plans are open</b>")
+    text = (
+        f"{e('crown')} <b>PREMIUM CONTENT HUB</b> {e('crown')}\n{LINE}\n\n"
+        f"{e('wave')} Welcome, <a href='tg://user?id={u.id}'><b>{escape(u.first_name)}</b></a>!\n"
+        f"Your gateway to exclusive private channels.\n\n"
+        f"{e('spark')} <b>WHY CHOOSE US</b>\n<blockquote>"
+        f"{e('gem')} Exclusive premium content\n{e('card')} Easy payment with any UPI app\n"
+        f"{e('shield')} Every payment manually verified\n{e('lock')} Your own private join link\n"
+        f"{e('gift')} Refer friends and save money</blockquote>\n"
+        f"{e('user')} <b>YOUR ACCOUNT</b>\n<blockquote>"
+        f"{e('users')} Referrals: <b>{refs}</b>\n{e('money')} Discount wallet: <b>₹{bal}</b></blockquote>\n"
+        f"{status}\n{LINE}\n{e('star')} <i>Choose an option below</i>")
+    btns = [B("Premium Plans", "gem", "plans"), B("My Referral", "gift", "ref", "success"),
+            B("My Profile", "user", "profile", "success"), B("How It Works", "help", "help")]
+    extra = [B("Contact Owner", "phone", url=f"https://t.me/{OWNER_USERNAME}", style="danger")]
     if u.id == OWNER:
-        extra.append(B("Owner Panel", "panel", "panel", "danger"))
+        extra.append(B("Owner Panel", "panel", "panel"))
     return text, kb(btns, extra)
 
 @r.message(CommandStart())
@@ -185,18 +244,27 @@ async def menus(c: CallbackQuery, state: FSMContext):
     elif c.data == "plans":
         free = get("mode") == "free"
         plans = rows("SELECT * FROM plans WHERE active=1")
-        btns = [B(f"{p['name']} • " + ("FREE" if free else f"{p['days']}d • ₹{p['price']}"),
-                  "crown", f"buy:{p['id']}", "success" if i % 4 in (0, 3) else "primary")
-                for i, p in enumerate(plans)]
-        text = f"{e('gem')} <b>Choose your content</b>" if plans else "No content added yet."
-        markup = kb(btns, [back()])
+        btns = [B(f"{p['name']} • " + ("FREE" if free else f"{p['days']} Days • ₹{p['price']}"),
+                  "crown", f"buy:{p['id']}") for p in plans]
+        listing = "\n\n".join(
+            f"{e('crown')} <b>{escape(p['name'])}</b>\n{e('cal')} {p['days']} days   "
+            f"{e('money')} " + ("<b>FREE</b>" if free else f"<b>₹{p['price']}</b>") for p in plans)
+        text = (f"{e('gem')} <b>UNLOCK PREMIUM ACCESS</b> {e('gem')}\n{LINE}\n\n"
+                f"{e('spark')} Handpicked private content, delivered straight to your Telegram.\n\n"
+                f"<blockquote>{listing}</blockquote>\n"
+                f"{e('shield')} Verified payments  {e('lock')} Personal join link\n\n"
+                f"{e('fire')} <b>Tap a plan below to get started</b>") if plans else (
+                f"{e('wait')} <b>New content is coming soon.</b> Please check back later.")
+        markup = kb([], btns + [back()])
     elif c.data == "ref":
         x = one("SELECT * FROM users WHERE id=?", u.id)
         me = await bot.me()
+        ref_link = f"https://t.me/{me.username}?start={u.id}"
+        markup = kb([], [B("Copy My Link", "copy", copy=ref_link), back()])
         text = (f"{e('party')} <b>Refer Friends & Earn Discounts!</b>\n\nInvite your friends using your "
                 f"personal referral link.\nEvery valid referral gives you <b>₹{get('bonus','0')}</b> off "
                 f"your next purchase.\n\n{e('link')} Share this link:\n"
-                f"<code>https://t.me/{me.username}?start={u.id}</code>\n\n"
+                f"<code>{ref_link}</code>\n\n"
                 f"{e('users')} Total Referrals: <b>{x['refs']}</b>\n{e('gift')} Current Discount: <b>₹{x['balance']}</b>")
     elif c.data == "profile":
         s = one("SELECT COUNT(*) n, COALESCE(SUM(amount),0) t, COALESCE(SUM(discount),0) d FROM orders "
@@ -211,8 +279,8 @@ async def menus(c: CallbackQuery, state: FSMContext):
     else:
         steps = ["Select your desired plan", "Scan the payment QR code", "Complete the payment in your UPI app",
                  "Upload the payment screenshot", "Submit your UTR / Transaction ID",
-                 "Wait for admin verification", f"Get activated, your access link arrives {e('ok')}"]
-        text = f"{e('help')} <b>How It Works</b>\n{LINE}\n\n" + "\n".join(f"{n}️⃣ {s}" for n, s in enumerate(steps, 1))
+                 "Wait for admin verification", f"Get activated after approval {e('ok')}"]
+        text = f"{e('help')} <b>How It Works</b>\n{LINE}\n\n" + "\n\n".join(f"{e('n' + str(n))} {s}" for n, s in enumerate(steps, 1))
     await show(c, text, markup)
 
 # ───────────── buying ─────────────
@@ -248,21 +316,31 @@ async def buy(c: CallbackQuery, state: FSMContext):
     uri = f"upi://pay?pa={quote(upi, safe='@')}&pn={quote(OWNER_USERNAME)}&am={amt}&cu=INR&tn={quote(p['name'][:30])}"
     buf = io.BytesIO()
     qrcode.make(uri).save(buf, format="PNG")
+    old = one("SELECT msg_id FROM pays WHERE user_id=?", uid)
+    if old:
+        try: await bot.delete_message(uid, old["msg_id"])
+        except TelegramAPIError: pass
+    expires = now() + QR_MINUTES * 60
     await state.set_state(Buy.pay)
     await state.set_data({"plan": p["id"], "amt": amt, "disc": disc})
-    price = f"<s>₹{p['price']}</s> ₹{amt} (referral discount ₹{disc})" if disc else f"₹{amt}"
-    await c.message.answer_photo(BufferedInputFile(buf.getvalue(), "upi.png"), caption=(
-        f"{e('card')} <b>Payment Instructions</b>\n{LINE}\n\n{e('crown')} Content: {escape(p['name'])}\n"
+    price = f"<s>₹{p['price']}</s> <b>₹{amt}</b> (saved ₹{disc})" if disc else f"<b>₹{amt}</b>"
+    sent = await c.message.answer_photo(BufferedInputFile(buf.getvalue(), "upi.png"), caption=(
+        f"{e('card')} <b>Payment Instructions</b>\n{LINE}\n\n"
+        f"<blockquote>{e('crown')} Content: <b>{escape(p['name'])}</b>\n"
         f"{e('cal')} Duration: {p['days']} days\n{e('money')} Amount: {price}\n"
-        f"{e('bank')} UPI ID: <code>{escape(upi)}</code>\n\n1️⃣ Scan this QR with any UPI app\n"
-        f"2️⃣ Pay exactly ₹{amt}\n3️⃣ Send the payment screenshot here {e('cam')}\n"
-        f"4️⃣ Then send your UTR / Transaction ID"),
-        reply_markup=kb([B("Payment Done", "ok", "paid", "success"),
-                         B("Cancel Transaction", "no", "cancel", "danger")]))
+        f"{e('bank')} UPI ID: <code>{escape(upi)}</code></blockquote>\n"
+        f"{e('n1')} Scan this QR with any UPI app\n{e('n2')} Pay exactly ₹{amt}\n"
+        f"{e('n3')} Send the payment screenshot here {e('cam')}\n"
+        f"{e('n4')} Then send your UTR / Transaction ID\n\n"
+        f"{e('wait')} <b>QR valid for {QR_MINUTES} minutes</b> (till {when(expires)})"),
+        reply_markup=kb([], [B("Payment Done", "ok", "paid", "success"),
+                             B("Close Transaction", "no", "cancel", "danger")]))
+    q("INSERT OR REPLACE INTO pays VALUES(?,?,?,?,?,?)", uid, p["id"], amt, disc, sent.message_id, expires)
 
 @r.callback_query(F.data == "cancel")
 async def cancel(c: CallbackQuery, state: FSMContext):
-    await c.answer("Cancelled")
+    await c.answer("Transaction closed")
+    q("DELETE FROM pays WHERE user_id=? AND msg_id=?", c.from_user.id, c.message.message_id)
     await state.clear()
     await c.message.delete()
     text, markup = home_view(c.from_user)
@@ -270,14 +348,16 @@ async def cancel(c: CallbackQuery, state: FSMContext):
 
 @r.callback_query(F.data == "paid")
 async def paid(c: CallbackQuery, state: FSMContext):
-    st = await state.get_state()
-    if st == Buy.utr.state:
+    if await state.get_state() == Buy.utr.state:
         return await c.answer("Screenshot received. Now send your UTR.", show_alert=True)
-    if st not in (Buy.pay.state, Buy.shot.state):
-        return await c.answer("Session expired. Select the plan again.", show_alert=True)
+    x = one("SELECT * FROM pays WHERE user_id=? AND msg_id=? AND expires>?",
+            c.from_user.id, c.message.message_id, now())
+    if not x:
+        return await c.answer("This QR has expired. Select the plan again.", show_alert=True)
     await c.answer()
     await state.set_state(Buy.shot)
-    await c.message.answer(f"{e('cam')} Send your payment screenshot.")
+    await state.set_data({"plan": x["plan"], "amt": x["amt"], "disc": x["disc"]})
+    await c.message.answer(f"{e('cam')} <b>Send your payment screenshot now.</b>")
 
 # ───────────── owner panel ─────────────
 def panel_view():
@@ -378,7 +458,14 @@ async def set_emoji(m: Message):
 @r.message(Command("resetemoji"), F.from_user.id == OWNER)
 async def reset_emoji(m: Message):
     q("DELETE FROM settings WHERE k LIKE 'emo_%'")
-    await m.answer("Premium emojis removed. Normal emojis are back.")
+    await m.answer(f"{e('ok')} Default premium emojis restored.")
+
+@r.message(Command("emoji"), F.from_user.id == OWNER)
+async def toggle_emoji(m: Message, command: CommandObject):
+    if command.args not in ("on", "off"):
+        return await m.answer("Use /emoji on or /emoji off")
+    put("emo_off", int(command.args == "off"))
+    await m.answer(f"Premium emojis turned {command.args}.")
 
 @r.message(StateFilter(Owner.wait), F.from_user.id == OWNER)
 async def owner_input(m: Message, state: FSMContext):
@@ -427,12 +514,18 @@ async def owner_input(m: Message, state: FSMContext):
     await m.answer(text, reply_markup=markup)
 
 # ───────────── screenshot & UTR ─────────────
-@r.message(StateFilter(Buy.pay, Buy.shot), F.photo)
+@r.message(StateFilter(None, Buy.pay, Buy.shot), F.photo)
 async def screenshot(m: Message, state: FSMContext):
+    x = one("SELECT * FROM pays WHERE user_id=? AND expires>?", m.from_user.id, now())
+    if not x:
+        return await m.answer(f"{e('wait')} No active payment. Select a plan again. "
+                              "If you already paid, contact the owner.")
     sent = await bot.send_photo(LOG, m.photo[-1].file_id, caption=(
         f"{e('cam')} Screenshot from <a href='tg://user?id={m.from_user.id}'>{escape(m.from_user.full_name)}</a>"
         f" (<code>{m.from_user.id}</code>)"))
-    await state.update_data(shot=m.photo[-1].file_id, shot_msg=sent.message_id)
+    await state.set_data({"plan": x["plan"], "amt": x["amt"], "disc": x["disc"],
+                          "shot": m.photo[-1].file_id, "shot_msg": sent.message_id})
+    q("DELETE FROM pays WHERE user_id=?", m.from_user.id)
     await state.set_state(Buy.utr)
     await m.answer(f"{e('id')} Now send your UTR / Transaction ID.")
 
@@ -523,8 +616,23 @@ async def ban_guard(handler, update, data):
             return
     return await handler(update, data)
 
+async def expire_qr():
+    for x in rows("SELECT * FROM pays WHERE expires<=?", now()):
+        uid = x["user_id"]
+        q("DELETE FROM pays WHERE user_id=?", uid)
+        state = dp.fsm.get_context(bot, chat_id=uid, user_id=uid)
+        if await state.get_state() in (Buy.pay.state, Buy.shot.state):
+            await state.clear()
+        try: await bot.delete_message(uid, x["msg_id"])
+        except TelegramAPIError: pass
+        await send(uid, f"{e('wait')} <b>QR Expired</b>\n{LINE}\n\nThis payment session has closed. "
+                        "Please do not pay on the old QR.\nAlready paid? Contact the owner.",
+                   kb([], [B("Retry Again", "retry", f"buy:{x['plan']}", "success"),
+                           B("Contact Owner", "phone", url=f"https://t.me/{OWNER_USERNAME}", style="danger")]))
+
 async def expiry_loop():
     while True:
+        await expire_qr()
         for o in rows("SELECT * FROM orders WHERE status='approved' AND expires<=?", now()):
             try:
                 keep = one("SELECT 1 FROM orders WHERE user_id=? AND chat_id=? AND status='approved' AND expires>?",
@@ -538,7 +646,7 @@ async def expiry_loop():
             except TelegramAPIError as x:
                 q("UPDATE orders SET status='kickfail' WHERE id=?", o["id"])
                 await send(OWNER, f"{e('no')} Couldn't remove <code>{o['user_id']}</code>: {escape(str(x))}")
-        await asyncio.sleep(30)
+        await asyncio.sleep(15)
 
 async def main():
     logging.basicConfig(level=logging.INFO)
