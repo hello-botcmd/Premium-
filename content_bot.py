@@ -1,12 +1,13 @@
 """Content selling bot (single owner).
 pip install "aiogram>=3.25" "qrcode[pil]" "pymongo[srv]"
 """
-import asyncio, io, logging, re, time
+import asyncio, io, logging, os, re, time
 from datetime import datetime, timedelta, timezone
 from html import escape
 from urllib.parse import quote
 
 import qrcode
+from aiohttp import web
 from pymongo import MongoClient, ReturnDocument
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -20,7 +21,7 @@ from aiogram.types import (BufferedInputFile, CallbackQuery, ChatJoinRequest, Co
 
 # testing values
 TOKEN = "9133077708:AAFU0u9nhZgo0HzWEILyfCAqMa8SUl2tixw"
-OWNERS = {8760574602,774989153}          # add more: {111, 222, 333}
+OWNERS = {8760574602, 774989153}
 OWNER_USERNAME = "Jerry_op007"
 LOG = -1005657679230
 MONGO_URI = "mongodb+srv://Jerry_op007:<db_password>@cluster0.zcsehpf.mongodb.net/"
@@ -820,10 +821,21 @@ async def expiry_loop():
             logging.exception("expiry loop")  # retry on the next round
         await asyncio.sleep(15)
 
+async def web_server():
+    """Gives Render's free Web Service an open port to check."""
+    app = web.Application()
+    async def alive(request):
+        return web.Response(text="Bot is running")
+    app.router.add_get("/", alive)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", int(os.environ.get("PORT", 10000))).start()
+
 async def main():
     logging.basicConfig(level=logging.INFO)
     dp.update.outer_middleware(ban_guard)
     dp.include_router(r)
+    await web_server()
     task = asyncio.create_task(expiry_loop())
     await dp.start_polling(bot)
 
