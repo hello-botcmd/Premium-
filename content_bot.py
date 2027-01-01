@@ -1,5 +1,5 @@
 """Content selling bot (single owner).
-pip install "aiogram>=3.25" "qrcode[pil]" "pymongo[srv]"
+pip install "aiogram>=3.25" "qrcode[pil]" "pymongo[srv]>=4.13"
 """
 import asyncio, io, logging, os, re, time
 from datetime import datetime, timedelta, timezone
@@ -7,8 +7,8 @@ from html import escape
 from urllib.parse import quote
 
 import qrcode
-from aiohttp import web
-from pymongo import MongoClient, ReturnDocument
+from aiohttp import web, ClientSession, ClientTimeout
+from pymongo import AsyncMongoClient, ReturnDocument
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
@@ -16,6 +16,7 @@ from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.base import BaseStorage
+from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.types import (BufferedInputFile, CallbackQuery, ChatJoinRequest, CopyTextButton, InputMediaPhoto,
                            InlineKeyboardButton, InlineKeyboardMarkup, Message)
 
@@ -31,40 +32,48 @@ bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
 r = Router()
 r.message.filter(F.chat.type == "private")
 
-# ───────────── database (MongoDB) ─────────────
-mongo = MongoClient(MONGO_URI, serverSelectionTimeoutMS=10000)
-mongo.admin.command("ping")  # stop at startup if the database is unreachable
+# ───────────── database (MongoDB, async) ─────────────
+mongo = AsyncMongoClient(MONGO_URI, serverSelectionTimeoutMS=10000)
 db = mongo["content_bot"]
 users, plans, orders, pays = db.users, db.plans, db.orders, db.pays
-orders.create_index("link")
-orders.create_index([("user_id", 1), ("status", 1)])
-orders.create_index([("status", 1), ("expires", 1)])
+utr_lock = asyncio.Lock()  # stops two people submitting the same UTR at once
 
-SETTINGS = {x["_id"]: x["v"] for x in db.settings.find()}  # cached: read on every button
+SETTINGS = {}  # cached: read on every button
+
+async def init_db():
+    await mongo.admin.command("ping")  # stop at startup if the database is unreachable
+    await orders.create_index("link")
+    await orders.create_index([("user_id", 1), ("status", 1)])
+    await orders.create_index([("status", 1), ("expires", 1)])
+    async for x in db.settings.find():
+        SETTINGS[x["_id"]] = x["v"]
+
 def get(k, d=""): return SETTINGS.get(k, d)
-def put(k, v):
+async def put(k, v):
     SETTINGS[k] = str(v)
-    db.settings.update_one({"_id": k}, {"$set": {"v": str(v)}}, upsert=True)
+    await db.settings.update_one({"_id": k}, {"$set": {"v": str(v)}}, upsert=True)
 
-def insert(col, **doc):
-    n = db.counters.find_one_and_update({"_id": col.name}, {"$inc": {"n": 1}}, upsert=True,
-                                        return_document=ReturnDocument.AFTER)["n"]
-    col.insert_one({"_id": n, "id": n, **doc})
+async def insert(col, **doc):
+    c = await db.counters.find_one_and_update({"_id": col.name}, {"$inc": {"n": 1}}, upsert=True,
+                                              return_document=ReturnDocument.AFTER)
+    n = c["n"]
+    await col.insert_one({"_id": n, "id": n, **doc})
     return n
 
-def new_order(**doc):
+async def new_order(**doc):
     base = dict(amount=0, discount=0, days=0, minutes=0, utr=None, shot=None, link=None,
                 joined=0, expires=None, promo=False, created=int(time.time()))
-    return insert(orders, **{**base, **doc})
+    return await insert(orders, **{**base, **doc})
 
-def user(uid): return users.find_one({"_id": uid})
-def set_user(uid, **f):
-    users.update_one({"_id": uid}, {"$set": f,
-                     "$setOnInsert": {k: v for k, v in dict(id=uid, refs=0, balance=0, banned=0).items() if k not in f}},
-                     upsert=True)
-def banned(uid): return (user(uid) or {}).get("banned")
-def drop_pay(uid): pays.delete_one({"_id": uid})
-def live_pay(uid, **extra): return pays.find_one({"_id": uid, "expires": {"$gt": int(time.time())}, **extra})
+async def user(uid): return await users.find_one({"_id": uid})
+async def set_user(uid, **f):
+    await users.update_one({"_id": uid}, {"$set": f,
+        "$setOnInsert": {k: v for k, v in dict(id=uid, refs=0, balance=0, banned=0).items() if k not in f}},
+        upsert=True)
+async def banned(uid): return (await user(uid) or {}).get("banned")
+async def drop_pay(uid): await pays.delete_one({"_id": uid})
+async def live_pay(uid, **extra):
+    return await pays.find_one({"_id": uid, "expires": {"$gt": int(time.time())}, **extra})
 
 class MongoStorage(BaseStorage):
     """Keeps conversation steps (screenshot, UTR, owner input) across restarts."""
@@ -72,17 +81,18 @@ class MongoStorage(BaseStorage):
     def _id(k): return f"{k.bot_id}:{k.chat_id}:{k.user_id}"
     async def set_state(self, key, state=None):
         value = state.state if isinstance(state, State) else state
-        db.fsm.update_one({"_id": self._id(key)}, {"$set": {"state": value}}, upsert=True)
+        await db.fsm.update_one({"_id": self._id(key)}, {"$set": {"state": value}}, upsert=True)
     async def get_state(self, key):
-        return (db.fsm.find_one({"_id": self._id(key)}) or {}).get("state")
+        return (await db.fsm.find_one({"_id": self._id(key)}) or {}).get("state")
     async def set_data(self, key, data):
-        db.fsm.update_one({"_id": self._id(key)}, {"$set": {"data": dict(data)}}, upsert=True)
+        await db.fsm.update_one({"_id": self._id(key)}, {"$set": {"data": dict(data)}}, upsert=True)
     async def get_data(self, key):
-        return (db.fsm.find_one({"_id": self._id(key)}) or {}).get("data", {})
+        return (await db.fsm.find_one({"_id": self._id(key)}) or {}).get("data", {})
     async def close(self):
-        mongo.close()
+        await mongo.close()
 
-dp = Dispatcher(storage=MongoStorage())
+# events_isolation: handle one update at a time per user (no double orders)
+dp = Dispatcher(storage=MongoStorage(), events_isolation=SimpleEventIsolation())
 
 def now(): return int(time.time())
 def when(ts): return datetime.fromtimestamp(ts, IST).strftime("%d %b %Y, %I:%M %p IST")
@@ -167,8 +177,8 @@ class Buy(StatesGroup):
 class Owner(StatesGroup):
     wait = State()
 
-def save_user(u):
-    set_user(u.id, name=u.full_name, username=u.username)
+async def save_user(u):
+    await set_user(u.id, name=u.full_name, username=u.username)
 
 async def send(uid, text, markup=None):
     try:
@@ -181,8 +191,8 @@ async def send(uid, text, markup=None):
         logging.warning("send %s: %s", uid, x)
         return False
 
-def menu_id(uid):
-    return (user(uid) or {}).get("menu")
+async def menu_id(uid):
+    return (await user(uid) or {}).get("menu")
 
 async def delete(chat, msg_id):
     if msg_id:
@@ -194,7 +204,7 @@ async def clean(m):
 
 async def screen(uid, text, markup=None, photo=None, fresh=False):
     """The single menu message: edit it, or replace it when it can't be edited."""
-    old = menu_id(uid)
+    old = await menu_id(uid)
     if old and not fresh:
         try:
             if photo:
@@ -215,19 +225,19 @@ async def screen(uid, text, markup=None, photo=None, fresh=False):
         logging.warning("screen %s: %s", uid, x)
         return None
     await delete(uid, old)
-    users.update_one({"_id": uid}, {"$set": {"menu": sent.message_id}})
+    await users.update_one({"_id": uid}, {"$set": {"menu": sent.message_id}})
     return sent.message_id
 
 async def adopt(c):
     """Treat the message whose button was tapped as the menu."""
-    old = menu_id(c.from_user.id)
+    old = await menu_id(c.from_user.id)
     if old != c.message.message_id:
         await delete(c.from_user.id, old)
-        users.update_one({"_id": c.from_user.id}, {"$set": {"menu": c.message.message_id}})
+        await users.update_one({"_id": c.from_user.id}, {"$set": {"menu": c.message.message_id}})
 
 async def notify(uid, text, btns=()):
     state = dp.fsm.get_context(bot, chat_id=uid, user_id=uid)
-    busy = await state.get_state() or pays.find_one({"_id": uid})
+    busy = await state.get_state() or await pays.find_one({"_id": uid})
     if busy:  # don't overwrite a payment or input in progress
         return await send(uid, text, kb([], list(btns) + [B("OK", "ok", "dismiss", "success")]))
     await screen(uid, text, kb([], list(btns) + [B("Main Menu", "back", "home")]), fresh=True)
@@ -263,7 +273,7 @@ async def is_member(chat, uid):
 async def make_link(chat, uid, oid):
     link = (await bot.create_chat_invite_link(chat, name=f"u{uid}-o{oid}",
             creates_join_request=True)).invite_link
-    orders.update_one({"_id": oid}, {"$set": {"link": link}})
+    await orders.update_one({"_id": oid}, {"$set": {"link": link}})
     return link
 
 async def revoke(o):
@@ -273,24 +283,24 @@ async def revoke(o):
 
 async def let_in(oid):
     """Approve a waiting join request (or the renewal of an existing member)."""
-    o = orders.find_one({"_id": oid})
+    o = await orders.find_one({"_id": oid})
     try:
         await bot.approve_chat_join_request(o["chat_id"], o["user_id"])
     except TelegramAPIError:
         if not await is_member(o["chat_id"], o["user_id"]):
             return False  # no request yet; join handler will approve it
-    orders.update_one({"_id": oid}, {"$set": {"joined": 1}})
+    await orders.update_one({"_id": oid}, {"$set": {"joined": 1}})
     if o["kind"] == "free":
-        orders.update_one({"_id": oid}, {"$set": {"expires": now() + o["minutes"] * 60}})
+        await orders.update_one({"_id": oid}, {"$set": {"expires": now() + o["minutes"] * 60}})
     await revoke(o)
-    until = orders.find_one({"_id": oid})["expires"]
+    until = (await orders.find_one({"_id": oid}))["expires"]
     await notify(o["user_id"], f"{e('party')} <b>Access activated!</b>\n{e('crown')} "
                  f"{escape(o['content'])}\n{e('cal')} Valid till: <b>{when(until)}</b>")
     return True
 
 # ───────────── start & menus ─────────────
-def home_view(u):
-    x = user(u.id)
+async def home_view(u):
+    x = await user(u.id)
     refs, bal = (x["refs"], x["balance"]) if x else (0, 0)
     free = get("mode") == "free"
     status = (f"{e('fire')} <b>FREE ACCESS MODE IS LIVE!</b>" if free
@@ -317,17 +327,17 @@ def home_view(u):
 async def start(m: Message, command: CommandObject, state: FSMContext):
     await state.clear()
     u = m.from_user
-    new = not user(u.id)
-    save_user(u)
+    new = not await user(u.id)
+    await save_user(u)
     ref = command.args
-    if new and ref and ref.isdigit() and int(ref) != u.id and user(int(ref)):
+    if new and ref and ref.isdigit() and int(ref) != u.id and await user(int(ref)):
         bonus = int(get("bonus", "0"))
-        users.update_one({"_id": u.id}, {"$set": {"referrer": int(ref)}})
-        users.update_one({"_id": int(ref)}, {"$inc": {"refs": 1, "balance": bonus}})
+        await users.update_one({"_id": u.id}, {"$set": {"referrer": int(ref)}})
+        await users.update_one({"_id": int(ref)}, {"$inc": {"refs": 1, "balance": bonus}})
         await notify(int(ref), f"{e('party')} <b>Referral successful!</b>\n{escape(u.full_name)} joined "
                    f"using your link.\n{e('gift')} ₹{bonus} added to your discount.")
-    drop_pay(u.id)
-    await screen(u.id, *home_view(u), fresh=True)
+    await drop_pay(u.id)
+    await screen(u.id, *await home_view(u), fresh=True)
     await clean(m)
 
 async def show(c: CallbackQuery, text, markup):
@@ -344,14 +354,14 @@ async def menus(c: CallbackQuery, state: FSMContext):
     await c.answer()
     await state.clear()
     u = c.from_user
-    save_user(u)
-    drop_pay(u.id)
+    await save_user(u)
+    await drop_pay(u.id)
     markup = kb([], [back()])
     if c.data == "home":
-        text, markup = home_view(u)
+        text, markup = await home_view(u)
     elif c.data == "plans":
         free = get("mode") == "free"
-        items = list(plans.find({"active": 1}).sort("_id", 1))
+        items = await plans.find({"active": 1}).sort("_id", 1).to_list()
         btns = [B(f"{p['name']} • " + (f"{p['days']} Days • " + ("FREE" if free or p['price'] == 0 else f"₹{p['price']}")),
                   "crown", f"buy:{p['id']}") for p in items]
         listing = "\n\n".join(
@@ -365,7 +375,7 @@ async def menus(c: CallbackQuery, state: FSMContext):
                 f"{e('wait')} <b>New content is coming soon.</b> Please check back later.")
         markup = kb([], btns + [back()])
     elif c.data == "ref":
-        x = user(u.id)
+        x = await user(u.id)
         me = await bot.me()
         ref_link = f"https://t.me/{me.username}?start={u.id}"
         markup = kb([], [B("Copy My Link", "copy", copy=ref_link), back()])
@@ -375,19 +385,19 @@ async def menus(c: CallbackQuery, state: FSMContext):
                 f"<code>{ref_link}</code>\n\n"
                 f"{e('users')} Total Referrals: <b>{x['refs']}</b>\n{e('gift')} Current Discount: <b>₹{x['balance']}</b>")
     elif c.data == "profile":
-        paid_docs = list(orders.find({"user_id": u.id, "kind": "paid",
-                                      "status": {"$in": ["approved", "expired", "kickfail"]}}))
+        paid_docs = await orders.find({"user_id": u.id, "kind": "paid",
+                                       "status": {"$in": ["approved", "expired", "kickfail"]}}).to_list()
         s = {"n": len(paid_docs), "t": sum(o["amount"] for o in paid_docs),
              "d": sum(o["discount"] for o in paid_docs)}
-        x = user(u.id)
-        subs = orders.find({"user_id": u.id, "status": "approved", "expires": {"$gt": now()}})
+        x = await user(u.id)
+        subs = await orders.find({"user_id": u.id, "status": "approved", "expires": {"$gt": now()}}).to_list()
         active = "\n".join(f"{e('ok')} {escape(o['content'])}: till {when(o['expires'])}" for o in subs) or "None"
         text = (f"{e('user')} <b>My Profile</b>\n{LINE}\nName: {escape(u.full_name)}\nID: <code>{u.id}</code>\n\n"
                 f"{e('id')} Purchases: <b>{s['n']}</b>\n{e('money')} Total spent: <b>₹{s['t']}</b>\n"
                 f"{e('gift')} Total saved: <b>₹{s['d']}</b>\n{e('users')} Referrals: <b>{x['refs']}</b>\n\n"
                 f"<b>Active access</b>\n{active}")
-        waiting = orders.find({"user_id": u.id, "joined": 0, "link": {"$ne": None},
-                               "status": {"$in": ["pending", "approved"]}})
+        waiting = await orders.find({"user_id": u.id, "joined": 0, "link": {"$ne": None},
+                                     "status": {"$in": ["pending", "approved"]}}).to_list()
         markup = kb([], [B(f"Join {o['content']}", "link", url=o["link"], style="success")
                          for o in waiting] + [back()])
     else:
@@ -401,30 +411,30 @@ async def menus(c: CallbackQuery, state: FSMContext):
 @r.callback_query(F.data.startswith("buy:"))
 async def buy(c: CallbackQuery, state: FSMContext):
     await c.answer()
-    save_user(c.from_user)
+    await save_user(c.from_user)
     uid = c.from_user.id
     await adopt(c)
-    drop_pay(uid)
+    await drop_pay(uid)
     await state.clear()
     home = kb([], [back("plans")])
-    p = plans.find_one({"_id": int(c.data[4:]), "active": 1})
+    p = await plans.find_one({"_id": int(c.data[4:]), "active": 1})
     if not p:
         return await screen(uid, "This content is no longer available.", home)
 
     free_item = p["price"] == 0
     if free_item or get("mode") == "free":
-        if not free_item and orders.find_one({"user_id": uid, "chat_id": p["chat_id"], "promo": True, "joined": 1}):
+        if not free_item and await orders.find_one({"user_id": uid, "chat_id": p["chat_id"], "promo": True, "joined": 1}):
             return await screen(uid, "You have already used your free access for this content.", home)
         if await is_member(p["chat_id"], uid):
             return await screen(uid, "You already have access to this channel.", home)
         mins = p["days"] * 1440 if free_item else int(get("free_min", "10"))
         span = f"{p['days']} days" if free_item else f"{mins} minutes"
         unused = {"user_id": uid, "chat_id": p["chat_id"], "kind": "free", "joined": 0}
-        for old in orders.find(unused):
+        async for old in orders.find(unused):
             await revoke(old)
-        orders.delete_many(unused)
-        oid = new_order(user_id=uid, chat_id=p["chat_id"], content=p["name"], minutes=mins,
-                        kind="free", status="approved", promo=not free_item)
+        await orders.delete_many(unused)
+        oid = await new_order(user_id=uid, chat_id=p["chat_id"], content=p["name"], minutes=mins,
+                              kind="free", status="approved", promo=not free_item)
         try:
             link = await make_link(p["chat_id"], uid, oid)
         except TelegramAPIError as err:
@@ -436,7 +446,7 @@ async def buy(c: CallbackQuery, state: FSMContext):
     upi = get("upi")
     if not upi:
         return await screen(uid, "Payments are not set up yet. Please contact the owner.", home)
-    bal = user(uid)["balance"]
+    bal = (await user(uid))["balance"]
     disc = max(0, min(bal, p["price"] - 1))
     amt = p["price"] - disc
     uri = f"upi://pay?pa={quote(upi, safe='@')}&pn={quote(OWNER_USERNAME)}&am={amt}&cu=INR&tn={quote(p['name'][:30])}"
@@ -459,21 +469,21 @@ async def buy(c: CallbackQuery, state: FSMContext):
                 B("Close Transaction", "no", "cancel", "danger")]),
         photo=BufferedInputFile(buf.getvalue(), "upi.png"))
     if msg_id:
-        pays.replace_one({"_id": uid}, {"_id": uid, "user_id": uid, "plan": p["id"], "amt": amt, "disc": disc,
-                                        "msg_id": msg_id, "expires": expires}, upsert=True)
+        await pays.replace_one({"_id": uid}, {"_id": uid, "user_id": uid, "plan": p["id"], "amt": amt,
+                                              "disc": disc, "msg_id": msg_id, "expires": expires}, upsert=True)
 
 @r.callback_query(F.data == "cancel")
 async def cancel(c: CallbackQuery, state: FSMContext):
     await c.answer("Transaction closed")
-    drop_pay(c.from_user.id)
+    await drop_pay(c.from_user.id)
     await state.clear()
-    await show(c, *home_view(c.from_user))
+    await show(c, *await home_view(c.from_user))
 
 @r.callback_query(F.data == "paid")
 async def paid(c: CallbackQuery, state: FSMContext):
     if await state.get_state() == Buy.utr.state:
         return await c.answer("Screenshot received. Now send your UTR.", show_alert=True)
-    x = live_pay(c.from_user.id, msg_id=c.message.message_id)
+    x = await live_pay(c.from_user.id, msg_id=c.message.message_id)
     if not x:
         return await c.answer("This QR has expired. Select the plan again.", show_alert=True)
     await c.answer()
@@ -515,29 +525,30 @@ PROMPTS = {
 async def panel(c: CallbackQuery, state: FSMContext):
     await c.answer()
     await state.clear()
-    drop_pay(c.from_user.id)
+    await drop_pay(c.from_user.id)
     a = c.data.removeprefix("o:")
     done = {"status": {"$in": ["approved", "expired", "kickfail"]}, "kind": "paid"}
     if a == "panel":
         return await show(c, *panel_view())
     if a == "sales":
-        docs = list(orders.find(done))
+        docs = await orders.find(done).to_list()
         s = {"n": len(docs), "t": sum(o["amount"] for o in docs)}
         return await show(c, f"{e('sales')} Total sales: <b>{s['n']}</b>\n{e('money')} Revenue: <b>₹{s['t']}</b>",
                           kb([], [back("panel")]))
     if a == "stats":
-        total = users.count_documents({})
-        buyers = len(orders.distinct("user_id", done))
-        top = [{"content": x["_id"], "n": x["n"], "t": x["t"]} for x in orders.aggregate([
+        total = await users.count_documents({})
+        buyers = len(await orders.distinct("user_id", done))
+        cursor = await orders.aggregate([
             {"$match": done}, {"$group": {"_id": "$content", "n": {"$sum": 1}, "t": {"$sum": "$amount"}}},
-            {"$sort": {"n": -1}}, {"$limit": 5}])]
+            {"$sort": {"n": -1}}, {"$limit": 5}])
+        top = [{"content": x["_id"], "n": x["n"], "t": x["t"]} for x in await cursor.to_list()]
         best = "\n".join(f"{i}. {escape(x['content'])}: {x['n']} sales, ₹{x['t']}" for i, x in enumerate(top, 1))
         return await show(c, f"{e('chart')} <b>Statistics</b>\n{LINE}\n{e('users')} Bot users: <b>{total}</b>\n"
                           f"{e('crown')} Paid users: <b>{buyers}</b>\n\n{e('fire')} <b>Top content</b>\n{best or 'No sales yet'}",
                           kb([], [back("panel")]))
     if a == "mode":
         if get("mode") == "free":
-            put("mode", "paid")
+            await put("mode", "paid")
             return await show(c, *panel_view())
         a = "free"
     await state.set_state(Owner.wait)
@@ -557,7 +568,7 @@ async def broadcast_cmd(m: Message, command: CommandObject):
     elif command.args:
         body = m.html_text.split(maxsplit=1)[1]
         n = 0
-        for u in list(users.find({"banned": 0})):
+        for u in await users.find({"banned": 0}).to_list():
             n += await send(u["id"], body)
             await asyncio.sleep(0.05)
         await panel_note(m.from_user.id, f"{e('ok')} Sent to {n} users.")
@@ -567,7 +578,7 @@ async def broadcast_cmd(m: Message, command: CommandObject):
 
 async def broadcast(m, msg_id):
     n = 0
-    for u in list(users.find({"banned": 0})):
+    for u in await users.find({"banned": 0}).to_list():
         try:
             await bot.copy_message(u["id"], m.chat.id, msg_id)
             n += 1
@@ -587,7 +598,7 @@ async def set_emoji(m: Message):
         words = raw[:x.offset * 2].decode("utf-16-le").split()
         key = next((w for w in reversed(words) if w in EMOJI), None)
         if key:
-            put("emo_" + key, x.custom_emoji_id)
+            await put("emo_" + key, x.custom_emoji_id)
             saved.append(key)
     if saved:
         await clean(m)
@@ -598,7 +609,7 @@ async def set_emoji(m: Message):
 
 @r.message(Command("resetemoji"), F.from_user.id.in_(OWNERS))
 async def reset_emoji(m: Message):
-    db.settings.delete_many({"_id": {"$regex": "^emo_[a-z0-9]+$", "$ne": "emo_off"}})
+    await db.settings.delete_many({"_id": {"$regex": "^emo_[a-z0-9]+$", "$ne": "emo_off"}})
     for k in [k for k in SETTINGS if k.startswith("emo_") and k != "emo_off"]:
         del SETTINGS[k]
     await clean(m)
@@ -609,7 +620,7 @@ async def toggle_emoji(m: Message, command: CommandObject):
     if command.args not in ("on", "off"):
         await clean(m)
         return await panel_note(m.from_user.id, "Use /emoji on or /emoji off")
-    put("emo_off", int(command.args == "off"))
+    await put("emo_off", int(command.args == "off"))
     await clean(m)
     await panel_note(m.from_user.id, f"Premium emojis turned {command.args}.")
 
@@ -635,26 +646,28 @@ async def owner_input(m: Message, state: FSMContext):
                 assert me.status == "administrator" and me.can_invite_users and me.can_restrict_members
             except (TelegramAPIError, AssertionError):
                 return await panel_note(m.from_user.id, "Bot must be admin there with invite and ban rights.", True)
-            insert(plans, chat_id=chat, name=name, price=price, days=days, active=1)
-        elif not plans.update_one({"chat_id": chat, "name": name, "price": price, "days": days, "active": 1},
-                                  {"$set": {"active": 0}}).modified_count:
-            return await panel_note(m.from_user.id, "No matching content found.", True)
+            await insert(plans, chat_id=chat, name=name, price=price, days=days, active=1)
+        else:
+            res = await plans.update_one({"chat_id": chat, "name": name, "price": price, "days": days, "active": 1},
+                                         {"$set": {"active": 0}})
+            if not res.modified_count:
+                return await panel_note(m.from_user.id, "No matching content found.", True)
     elif a == "upi":
         if not re.fullmatch(r"[\w.\-]{2,}@[A-Za-z][\w.\-]+", t):
             return await panel_note(m.from_user.id, "That doesn't look like a UPI ID.", True)
-        put("upi", t)
+        await put("upi", t)
     else:
         if not t.isdigit() or (a == "free" and int(t) < 1):
             return await panel_note(m.from_user.id, "Send a valid number.", True)
         if a in ("ban", "unban"):
             if int(t) in OWNERS:
                 return await panel_note(m.from_user.id, "Owners can't be banned.", True)
-            set_user(int(t), banned=int(a == "ban"))
+            await set_user(int(t), banned=int(a == "ban"))
         elif a == "bonus":
-            put("bonus", int(t))
+            await put("bonus", int(t))
         else:
-            put("free_min", int(t))
-            put("mode", "free")
+            await put("free_min", int(t))
+            await put("mode", "free")
     await state.clear()
     await panel_note(m.from_user.id, f"{e('ok')} Done.")
 
@@ -665,13 +678,13 @@ def close_kb():
 @r.message(StateFilter(Buy.shot), F.photo)
 async def screenshot(m: Message, state: FSMContext):
     uid = m.from_user.id
-    x = live_pay(uid)
+    x = await live_pay(uid)
     if not x:
         await state.clear()
         await screen(uid, f"{e('wait')} No active payment. Already paid? Contact the owner.", kb([], [back()]))
         return await clean(m)
     await state.set_data({"plan": x["plan"], "amt": x["amt"], "disc": x["disc"], "shot": m.photo[-1].file_id})
-    drop_pay(uid)
+    await drop_pay(uid)
     await state.set_state(Buy.utr)
     # QR and instructions are replaced here
     await screen(uid, f"{e('id')} <b>Screenshot received.</b>\nNow send your UTR / Transaction ID.", close_kb())
@@ -679,7 +692,7 @@ async def screenshot(m: Message, state: FSMContext):
 
 @r.message(StateFilter(None, Buy.pay), F.photo)
 async def early_photo(m: Message):
-    x = live_pay(m.from_user.id)
+    x = await live_pay(m.from_user.id)
     await clean(m)
     if x:
         return await send(m.from_user.id, f"{e('ok')} Tap <b>Payment Done</b> first, then send the screenshot.",
@@ -692,18 +705,24 @@ async def utr(m: Message, state: FSMContext):
     await clean(m)
     if not re.fullmatch(r"[A-Za-z0-9]{10,30}", code):
         return await screen(uid, "Invalid UTR. Send the transaction ID only (usually 12 digits).", close_kb())
-    if orders.find_one({"utr": code, "status": {"$ne": "rejected"}}):
-        return await screen(uid, "This UTR was already submitted. Check it and send again.", close_kb())
     d = await state.get_data()
-    p = plans.find_one({"_id": d["plan"]})
+    p = await plans.find_one({"_id": d["plan"]})
     home = kb([], [back()])
-    if d["disc"] and not users.update_one({"_id": uid, "balance": {"$gte": d["disc"]}},
-                                          {"$inc": {"balance": -d["disc"]}}).modified_count:
+    t = now()
+    async with utr_lock:
+        used = await orders.find_one({"utr": code, "status": {"$ne": "rejected"}})
+        paid_ok = not used and (not d["disc"] or (await users.update_one(
+            {"_id": uid, "balance": {"$gte": d["disc"]}},
+            {"$inc": {"balance": -d["disc"]}})).modified_count)
+        if paid_ok:
+            oid = await new_order(user_id=uid, chat_id=p["chat_id"], content=p["name"], amount=d["amt"],
+                                  discount=d["disc"], days=p["days"], kind="paid", status="pending",
+                                  shot=d["shot"], utr=code, created=t)
+    if used:
+        return await screen(uid, "This UTR was already submitted. Check it and send again.", close_kb())
+    if not paid_ok:
         await state.clear()
         return await screen(uid, "Your discount changed. Contact the owner with your UTR.", home)
-    t = now()
-    oid = new_order(user_id=uid, chat_id=p["chat_id"], content=p["name"], amount=d["amt"], discount=d["disc"],
-                    days=p["days"], kind="paid", status="pending", shot=d["shot"], utr=code, created=t)
     await state.clear()
     log = await post_card(d["shot"], (
         f"{e('card')} <b>Payment No: #{oid}</b>\n{LINE}\n"
@@ -712,10 +731,10 @@ async def utr(m: Message, state: FSMContext):
         f"{e('cal')} Days: {p['days']}\n{e('id')} UTR: <code>{code}</code>\n{e('wait')} Time: {when(t)}"),
         kb([B("Accept", "ok", f"ok:{oid}", "success"), B("Reject", "no", f"no:{oid}", "danger")]))
     if not log:
-        orders.delete_one({"_id": oid})
-        users.update_one({"_id": uid}, {"$inc": {"balance": d["disc"]}})
+        await orders.delete_one({"_id": oid})
+        await users.update_one({"_id": uid}, {"$inc": {"balance": d["disc"]}})
         return await screen(uid, "Could not submit. Please contact the owner with your UTR.", home)
-    orders.update_one({"_id": oid}, {"$set": {"log_msg": log.message_id}})
+    await orders.update_one({"_id": oid}, {"$set": {"log_msg": log.message_id}})
     try:
         link = await make_link(p["chat_id"], uid, oid)
     except TelegramAPIError as x:
@@ -740,20 +759,21 @@ async def review(c: CallbackQuery):
         return await c.answer("Owner only", show_alert=True)
     act, oid = c.data.split(":")
     status = "approved" if act == "ok" else "rejected"
-    if not orders.update_one({"_id": int(oid), "status": "pending"}, {"$set": {"status": status}}).modified_count:
+    res = await orders.update_one({"_id": int(oid), "status": "pending"}, {"$set": {"status": status}})
+    if not res.modified_count:
         return await c.answer("Already processed")
     await c.answer(status.title())
-    o = orders.find_one({"_id": int(oid)})
+    o = await orders.find_one({"_id": int(oid)})
     if act == "ok":
-        others = orders.find({"user_id": o["user_id"], "chat_id": o["chat_id"], "status": "approved",
-                              "_id": {"$ne": o["id"]}, "expires": {"$ne": None}})
+        others = await orders.find({"user_id": o["user_id"], "chat_id": o["chat_id"], "status": "approved",
+                                    "_id": {"$ne": o["id"]}, "expires": {"$ne": None}}).to_list()
         last = max((x["expires"] for x in others), default=0)
-        orders.update_one({"_id": o["id"]}, {"$set": {"expires": max(last, now()) + o["days"] * 86400}})
+        await orders.update_one({"_id": o["id"]}, {"$set": {"expires": max(last, now()) + o["days"] * 86400}})
         if not await let_in(o["id"]):
             await notify(o["user_id"], f"{e('ok')} Payment approved! Send your join request to enter.",
                          [B("Send Join Request", "link", url=o["link"], style="success")] if o["link"] else [])
     else:
-        users.update_one({"_id": o["user_id"]}, {"$inc": {"balance": o["discount"]}})
+        await users.update_one({"_id": o["user_id"]}, {"$inc": {"balance": o["discount"]}})
         try: await bot.decline_chat_join_request(o["chat_id"], o["user_id"])
         except TelegramAPIError: pass
         await revoke(o)
@@ -765,10 +785,10 @@ async def review(c: CallbackQuery):
 async def join(req: ChatJoinRequest):
     if not req.invite_link:
         return
-    o = orders.find_one({"link": req.invite_link.invite_link})
+    o = await orders.find_one({"link": req.invite_link.invite_link})
     if not o:
         return  # not one of our links, leave it alone
-    if req.from_user.id != o["user_id"] or o["status"] not in ("pending", "approved") or banned(req.from_user.id):
+    if req.from_user.id != o["user_id"] or o["status"] not in ("pending", "approved") or await banned(req.from_user.id):
         return await req.decline()
     if o["status"] == "approved":
         await let_in(o["id"])
@@ -780,14 +800,14 @@ async def chatid(m: Message):
 async def ban_guard(handler, update, data):
     who = data.get("event_from_user")
     if who and update.chat_join_request is None:
-        if banned(who.id):
+        if await banned(who.id):
             return
     return await handler(update, data)
 
 async def expire_qr():
-    for x in list(pays.find({"expires": {"$lte": now()}})):
+    for x in await pays.find({"expires": {"$lte": now()}}).to_list():
         uid = x["user_id"]
-        drop_pay(uid)
+        await drop_pay(uid)
         state = dp.fsm.get_context(bot, chat_id=uid, user_id=uid)
         if await state.get_state() in (Buy.pay.state, Buy.shot.state):
             await state.clear()
@@ -798,18 +818,18 @@ async def expire_qr():
                              back()]), fresh=True)
 
 async def expire_access():
-    for o in list(orders.find({"status": "approved", "expires": {"$lte": now()}})):
+    for o in await orders.find({"status": "approved", "expires": {"$lte": now()}}).to_list():
         try:
-            keep = orders.find_one({"user_id": o["user_id"], "chat_id": o["chat_id"],
-                                    "status": "approved", "expires": {"$gt": now()}})
+            keep = await orders.find_one({"user_id": o["user_id"], "chat_id": o["chat_id"],
+                                          "status": "approved", "expires": {"$gt": now()}})
             if not keep and o["user_id"] not in OWNERS:
                 await bot.ban_chat_member(o["chat_id"], o["user_id"])
                 await bot.unban_chat_member(o["chat_id"], o["user_id"], only_if_banned=True)
                 await revoke(o)
                 await notify(o["user_id"], f"{e('wait')} Your access to <b>{escape(o['content'])}</b> has ended.")
-            orders.update_one({"_id": o["id"]}, {"$set": {"status": "expired"}})
+            await orders.update_one({"_id": o["id"]}, {"$set": {"status": "expired"}})
         except TelegramAPIError as x:
-            orders.update_one({"_id": o["id"]}, {"$set": {"status": "kickfail"}})
+            await orders.update_one({"_id": o["id"]}, {"$set": {"status": "kickfail"}})
             await notify_owners(f"{e('no')} Couldn't remove <code>{o['user_id']}</code>: {escape(str(x))}")
 
 async def expiry_loop():
@@ -821,6 +841,7 @@ async def expiry_loop():
             logging.exception("expiry loop")  # retry on the next round
         await asyncio.sleep(15)
 
+# ───────────── web server & uptimer ─────────────
 async def web_server():
     """Gives Render's free Web Service an open port to check."""
     app = web.Application()
@@ -831,12 +852,27 @@ async def web_server():
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", int(os.environ.get("PORT", 10000))).start()
 
+async def keep_alive():
+    """Pings the public URL every 5 minutes so Render doesn't put the bot to sleep."""
+    url = os.environ.get("RENDER_EXTERNAL_URL")  # set by Render
+    if not url:
+        return
+    async with ClientSession(timeout=ClientTimeout(total=30)) as s:
+        while True:
+            await asyncio.sleep(300)
+            try:
+                async with s.get(url) as resp:
+                    logging.info("ping %s", resp.status)
+            except Exception as x:
+                logging.warning("ping failed: %s", x)
+
 async def main():
     logging.basicConfig(level=logging.INFO)
+    await web_server()
+    await init_db()
     dp.update.outer_middleware(ban_guard)
     dp.include_router(r)
-    await web_server()
-    task = asyncio.create_task(expiry_loop())
+    tasks = [asyncio.create_task(expiry_loop()), asyncio.create_task(keep_alive())]
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
