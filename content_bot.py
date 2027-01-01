@@ -23,7 +23,7 @@ TOKEN = "9133077708:AAFU0u9nhZgo0HzWEILyfCAqMa8SUl2tixw"
 OWNERS = {8760574602,774989153}          # add more: {111, 222, 333}
 OWNER_USERNAME = "Jerry_op007"
 LOG = -1005657679230
-MONGO_URI = "mongodb+srv://Jerry_op007:<db_password>@cluster0.zcsehpf.mongodb.net/ 
+MONGO_URI = "mongodb+srv://Jerry_op007:<db_password>@cluster0.zcsehpf.mongodb.net/"
 "
 IST = timezone(timedelta(hours=5, minutes=30))
 
