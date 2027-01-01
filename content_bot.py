@@ -24,7 +24,6 @@ OWNERS = {8760574602,774989153}          # add more: {111, 222, 333}
 OWNER_USERNAME = "Jerry_op007"
 LOG = -1005657679230
 MONGO_URI = "mongodb+srv://Jerry_op007:<db_password>@cluster0.zcsehpf.mongodb.net/"
-"
 IST = timezone(timedelta(hours=5, minutes=30))
 
 bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
